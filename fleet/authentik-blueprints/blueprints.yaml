@@ -22,40 +22,109 @@ data:
           authentication_flow: !Find [authentik_flows.flow, [slug, "default-source-authentication"]]
           enrollment_flow: !Find [authentik_flows.flow, [slug, "default-source-enrollment"]]
   
-  01-keycloak-source.yaml: |
+  01-github-source.yaml: |
     version: 1
     metadata:
-      name: keycloak-source
+      name: github-source
     entries:
-      - model: authentik_sources_oauth.oauthsource
-        id: keycloak
+      - model: authentik_sources_oauth.oauthsourcepropertymapping
+        id: github-org-membership
         identifiers:
-          name: Keycloak
+          name: GitHub iftech membership
         attrs:
-          name: Keycloak
-          slug: keycloak
-          provider_type: openidconnect
-          consumer_key: !Env KEYCLOAK_CLIENT_ID
-          consumer_secret: !Env KEYCLOAK_CLIENT_SECRET
-          oidc_well_known_url: "https://auth.logos.co/realms/logos-co/.well-known/openid-configuration"
-          oidc_jwks_url: "https://auth.logos.co/realms/logos-co/protocol/openid-connect/certs"
-          pkce: none
+          name: GitHub iftech membership
+          expression: |
+            organization = "iftech"
+            response = client.do_request(
+                "GET",
+                f"https://api.github.com/user/memberships/orgs/{organization}",
+                token=token,
+            )
+            if response.status_code == 404:
+                active = False
+            else:
+                response.raise_for_status()
+                active = response.json().get("state") == "active"
+            return {
+                "attributes": {
+                    "github_org_membership": {"organization": organization, "active": active}
+                }
+            }
+
+      - model: authentik_sources_oauth.oauthsource
+        id: github
+        identifiers:
+          name: GitHub
+        attrs:
+          name: GitHub
+          slug: github
+          provider_type: github
+          consumer_key: !Env GITHUB_CLIENT_ID
+          consumer_secret: !Env GITHUB_CLIENT_SECRET
+          additional_scopes: "read:org"
+          user_property_mappings:
+            - !KeyOf github-org-membership
           authentication_flow: !Find [authentik_flows.flow, [slug, "default-source-authentication"]]
           enrollment_flow: !Find [authentik_flows.flow, [slug, "default-source-enrollment"]]
+
+      # Source logins are only allowed for active iftech members via GitHub
+      - model: authentik_policies_expression.expressionpolicy
+        id: source-login-iftech-only
+        identifiers:
+          name: source-login-iftech-only
+        attrs:
+          name: source-login-iftech-only
+          expression: |
+            source = request.context.get("source")
+            if getattr(source, "provider_type", None) != "github":
+                ak_message("Only GitHub login is allowed.")
+                return False
+            membership = (
+                request.context.get("prompt_data", {})
+                .get("attributes", {})
+                .get("github_org_membership", {})
+            )
+            if not membership.get("active"):
+                ak_message("You are not an active member of the iftech GitHub organization.")
+                return False
+            return True
+
+      # "all" so the policy above can deny; the default if-sso policy passes every source login
+      - model: authentik_flows.flow
+        identifiers:
+          slug: default-source-enrollment
+        attrs:
+          policy_engine_mode: all
+      - model: authentik_flows.flow
+        identifiers:
+          slug: default-source-authentication
+        attrs:
+          policy_engine_mode: all
+
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          policy: !KeyOf source-login-iftech-only
+          target: !Find [authentik_flows.flow, [slug, "default-source-enrollment"]]
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          policy: !KeyOf source-login-iftech-only
+          target: !Find [authentik_flows.flow, [slug, "default-source-authentication"]]
   
   02-link-sources.yaml: |
     version: 1
     metadata:
       name: link-sources-to-identification-stage
     entries:
-      # Link BOTH sources to the default authentication flow's identification stage
+      # Sources shown on the default authentication flow's identification stage
       - model: authentik_stages_identification.identificationstage
         identifiers:
           name: default-authentication-identification
         attrs:
           sources:
             #- !Find [authentik_sources_oauth.oauthsource, [slug, "google"]]
-            - !Find [authentik_sources_oauth.oauthsource, [slug, "keycloak"]]
+            - !Find [authentik_sources_oauth.oauthsource, [slug, "github"]]
   
   10-proxy-forwardauth-with-outpost.yaml: |
     version: 1
